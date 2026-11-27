@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Passkeys (WebAuthn) from Scratch</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 540px; margin: 3rem auto; padding: 0 1rem; line-height: 1.5; }
+    input, button { font-size: 1rem; padding: 0.55rem 0.8rem; margin: 0.35rem 0; }
+    button { cursor: pointer; }
+    pre { background: #111827; color: #f9fafb; padding: 1rem; border-radius: 6px; overflow-x: auto; }
+  </style>
+</head>
+<body>
+  <h1>Passkey Demo</h1>
+  <div id="status">Checking WebAuthn support...</div>
+
+  <h2>Register or Sign In</h2>
+  <!-- autocomplete="username webauthn" enables Conditional UI (passkey autofill) -->
+  <input id="username" type="text" placeholder="alice@example.com" autocomplete="username webauthn" />
+  <div>
+    <button id="btn-register">Register Passkey</button>
+    <button id="btn-login">Sign In with Passkey</button>
+  </div>
+  <pre id="log">Ready.</pre>
+
+  <script>
+    const log = (msg) => { document.getElementById("log").textContent = typeof msg === "string" ? msg : JSON.stringify(msg, null, 2); };
+
+    // Base64URL <-> ArrayBuffer helpers
+    const b64urlToBuf = (b64url) => {
+      const pad = "=".repeat((4 - (b64url.length % 4)) % 4);
+      const b64 = (b64url + pad).replace(/-/g, "+").replace(/_/g, "/");
+      return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)).buffer;
+    };
+    const bufToB64url = (buf) => {
+      const bytes = new Uint8Array(buf);
+      let str = "";
+      bytes.forEach((b) => (str += String.fromCharCode(b)));
+      return btoa(str).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    };
+
+    let conditionalAbort = null;
+
+    async function registerPasskey() {
+      if (conditionalAbort) conditionalAbort.abort();
+      const username = document.getElementById("username").value;
+      const optRes = await fetch("/register/options", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username }),
+      });
+      if (!optRes.ok) return log(await optRes.json());
+      const { ceremony_id, options } = await optRes.json();
+
+      options.challenge = b64urlToBuf(options.challenge);
+      options.user.id = b64urlToBuf(options.user.id);
+      if (options.excludeCredentials) {
+        options.excludeCredentials = options.excludeCredentials.map((c) => ({ ...c, id: b64urlToBuf(c.id) }));
+      }
+
+      const cred = await navigator.credentials.create({ publicKey: options });
+      const payload = {
+        id: cred.id,
+        rawId: bufToB64url(cred.rawId),
+        type: cred.type,
+        response: {
+          attestationObject: bufToB64url(cred.response.attestationObject),
+          clientDataJSON: bufToB64url(cred.response.clientDataJSON),
+          transports: cred.response.getTransports ? cred.response.getTransports() : [],
+        },
+      };
+
+      const verRes = await fetch("/register/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ceremony_id, credential: payload }),
+      });
+      log(await verRes.json());
+    }
+
+    async function authenticatePasskey(mediation = "optional") {
+      if (mediation !== "conditional" && conditionalAbort) conditionalAbort.abort();
+      const optRes = await fetch("/login/options", { method: "POST" });
+      const { ceremony_id, options } = await optRes.json();
+      options.challenge = b64urlToBuf(options.challenge);
+
+      conditionalAbort = new AbortController();
+      const cred = await navigator.credentials.get({
+        publicKey: options,
+        mediation,
+        signal: conditionalAbort.signal,
+      });
+
+      const payload = {
+        id: cred.id,
+        rawId: bufToB64url(cred.rawId),
+        type: cred.type,
+        response: {
+          authenticatorData: bufToB64url(cred.response.authenticatorData),
+          clientDataJSON: bufToB64url(cred.response.clientDataJSON),
+          signature: bufToB64url(cred.response.signature),
+          userHandle: cred.response.userHandle ? bufToB64url(cred.response.userHandle) : null,
+        },
+      };
+
+      const verRes = await fetch("/login/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ceremony_id, credential: payload }),
+      });
+      log(await verRes.json());
+    }
+
+    (async () => {
+      const statusEl = document.getElementById("status");
+      if (!window.PublicKeyCredential) {
+        statusEl.textContent = "WebAuthn is not supported in this browser.";
+        return;
+      }
+      statusEl.textContent = "WebAuthn supported.";
+
+      if (PublicKeyCredential.isConditionalMediationAvailable &&
+          await PublicKeyCredential.isConditionalMediationAvailable()) {
+        authenticatePasskey("conditional").catch(() => {});
+      }
+
+      document.getElementById("btn-register").onclick = () =>
+        registerPasskey().catch((e) => log(`Error: ${e.message}`));
+      document.getElementById("btn-login").onclick = () =>
+        authenticatePasskey("optional").catch((e) => log(`Error: ${e.message}`));
+    })();
+  </script>
+</body>
+</html>
